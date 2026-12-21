@@ -91,6 +91,8 @@ ui_caja() {
   printf '  %s╰%s╯%s\n' "$c" "$(ui_rep ─ $((w - 2)))" "$FIN"
 }
 ui_parar() { [[ -n $UI_GIRO ]] || return 0; kill "$UI_GIRO" 2>/dev/null || true; wait "$UI_GIRO" 2>/dev/null || true; UI_GIRO=""; printf '\r\e[2K' >&2; }
+# Un error ya mostrado sale con este código: así quien llamó (un $(…) o el nodo, con pct exec) no lo repite.
+UI_YA_MOSTRADO=97
 error() { # error "qué pasó" [dónde falló]
   ui_parar
   local l lineas=("" ) primera=1
@@ -102,17 +104,63 @@ error() { # error "qué pasó" [dónde falló]
     printf '\n'
     if ((UI_PASO)); then ui_cadena falla; printf '\n'; fi
     ui_caja "$RO" "$UI_FALLO" "${lineas[@]}"
-    [[ -z ${2:-} ]] || printf '  %s%s%s\n' "$GR" "$2" "$FIN"
+    if [[ -n ${2:-} ]]; then printf '  %s%s%s\n' "$GR" "$2" "$FIN"; fi
     printf '\n'
   } >&2
-  if declare -F ui_al_fallar >/dev/null; then ui_al_fallar "$1" || true; fi
-  exit 1
+  if ((BASH_SUBSHELL == 0)) && declare -F ui_al_fallar >/dev/null; then ui_al_fallar "$1" || true; fi
+  exit "$UI_YA_MOSTRADO"
+}
+# Para la trampa ERR: si lo que falló ya mostró su error, no se repite (solo se marca el paso); si no, se avisa.
+ui_fallo_linea() { # código línea
+  trap - ERR
+  if (($1 == UI_YA_MOSTRADO)); then
+    ui_parar
+    if ((UI_PASO)) && [[ -z ${PRESIONLAB_ANIDADO:-} ]]; then { printf '\n'; ui_cadena falla; printf '\n'; } >&2; fi
+    if ((BASH_SUBSHELL == 0)) && declare -F ui_al_fallar >/dev/null; then ui_al_fallar "" || true; fi
+    exit "$UI_YA_MOSTRADO"
+  fi
+  error "${UI_FALLO_TEXTO:-Algo falló a mitad de camino.}" "Falló en la línea $2"
+}
+# Ctrl+C: se para el indicador, se deja la terminal bien y se sale sin cajas de error.
+ui_cancelar() {
+  trap - ERR INT
+  ui_parar; stty sane 2>/dev/null </dev/tty || true
+  if [[ -n ${PRESIONLAB_ANIDADO:-} ]]; then exit 130; fi
+  printf '\n\n  %s!%s %sCancelaste el instalador.%s\n' "$AM$NEG" "$FIN" "$AM" "$FIN" >&2
+  if ((BASH_SUBSHELL == 0)) && declare -F ui_al_cancelar >/dev/null; then ui_al_cancelar || true; fi
+  printf '\n' >&2
+  exit 130
+}
+# Lee una tecla y dice cuál fue: enter, arriba, abajo, izquierda, derecha, borrar, esc, otra, fin, o «c:X» para
+# un carácter. Las flechas llegan como varias letras (ESC [ B) y en la consola web de Proxmox pueden llegar con
+# retraso: se espera un poco y se lee la secuencia entera, así nunca se cuela como texto ni se confunde con Esc.
+ui_tecla() {
+  local k="" s="" c="" seq=""
+  if ! IFS= read -rsn1 k </dev/tty; then echo fin; return 0; fi
+  case $k in
+    ''|$'\n'|$'\r') echo enter ;;
+    $'\x7f'|$'\b') echo borrar ;;
+    $'\t') echo otra ;;
+    $'\e')
+      if ! IFS= read -rsn1 -t 0.4 s </dev/tty; then echo esc; return 0; fi
+      if [[ $s != '[' && $s != O ]]; then echo otra; return 0; fi   # Alt+tecla
+      while IFS= read -rsn1 -t 0.4 c </dev/tty; do
+        seq+=$c
+        if [[ $c == [A-Za-z~] ]] || ((${#seq} > 10)); then break; fi
+      done
+      case $seq in
+        *A) echo arriba ;; *B) echo abajo ;; *C) echo derecha ;; *D) echo izquierda ;; *) echo otra ;;
+      esac ;;
+    [[:cntrl:]]) echo otra ;;
+    *) printf 'c:%s\n' "$k" ;;
+  esac
+  return 0
 }
 # Corre un comando con un indicador que gira; sin terminal solo anota la línea. Devuelve lo que devuelve el comando.
 girar() { # girar "Texto" comando…
   local m=$1 r=0; shift
   if [[ -z $UI_TECLAS || -n $UI_GIRO ]]; then info "$m…" >&2; "$@" || r=$?; return $r; fi   # a stderr: lo que devuelve el comando queda limpio
-  ( trap - ERR; set +e; i=0; fr=(◐ ◓ ◑ ◒)
+  ( trap - ERR INT; set +e; i=0; fr=(◐ ◓ ◑ ◒)
     while kill -0 $$ 2>/dev/null; do printf '\r  %s%s%s %s%s…%s ' "$AZ" "${fr[i++ % 4]}" "$FIN" "$m" "$GR" "$FIN" >&2; sleep 0.12; done ) >/dev/null &
   UI_GIRO=$!
   "$@" || r=$?
@@ -125,12 +173,34 @@ ui_texto() { # primera línea en negrita, las demás en gris
     if ((primera)); then printf '  %s%s%s\n' "$NEG" "$l" "$FIN" >&2; primera=0; else printf '  %s%s%s\n' "$GR" "$l" "$FIN" >&2; fi
   done < <(printf '%b\n' "$1")
 }
+# Sí o No. S o N eligen, ←→ (o ↑↓) cambian la marcada, Enter acepta la marcada. Las demás teclas no hacen nada.
 confirmar() { # confirmar "Texto" [si|no por defecto]
-  local def=${2:-si} r
+  local def=${2:-si} r t si=1
   if [[ -n ${UI_AUTO:-} ]] || ! ui_tty; then [[ $def == si ]]; return; fi
+  [[ $def == si ]] || si=0
   printf '\n' >&2; ui_texto "$1"
-  read -r -p "  ${AZ}❯${FIN} $([[ $def == si ]] && echo "${NEG}S${FIN}${GR}/n${FIN}" || echo "${GR}s/${FIN}${NEG}N${FIN}") " r </dev/tty || return 1
-  [[ "${r:-$([[ $def == si ]] && echo s)}" =~ ^[sS] ]]
+  if [[ -z $UI_TECLAS ]]; then
+    while :; do
+      read -r -p "  $([[ $def == si ]] && echo "[S/n]" || echo "[s/N]") " r </dev/tty || return 1
+      r=${r//[[:space:]]/}
+      case ${r,,} in '') [[ $def == si ]]; return ;; s|si|sí|y|yes) return 0 ;; n|no) return 1 ;; esac
+      printf '  Escribe s o n.\n' >&2
+    done
+  fi
+  while :; do
+    if ((si)); then printf '\r\e[2K  %s❯%s %s Sí %s   %sNo%s' "$AZ$NEG" "$FIN" "$AZ$NEG$SUB" "$FIN" "$GR" "$FIN" >&2
+    else printf '\r\e[2K  %s❯%s %sSí%s   %s No %s' "$AZ$NEG" "$FIN" "$GR" "$FIN" "$AZ$NEG$SUB" "$FIN" >&2; fi
+    t=$(ui_tecla)
+    case $t in
+      enter) break ;;
+      c:s|c:S|c:y|c:Y) si=1; break ;;
+      c:n|c:N) si=0; break ;;
+      izquierda|derecha|arriba|abajo|c:h|c:l|c:j|c:k) si=$((1 - si)) ;;
+      fin) printf '\n' >&2; return 1 ;;
+    esac
+  done
+  if ((si)); then printf '\r\e[2K  %s✓%s Sí\n' "$VE" "$FIN" >&2; return 0; fi
+  printf '\r\e[2K  %s✓%s No\n' "$VE" "$FIN" >&2; return 1
 }
 preguntar() { # preguntar "Texto" "por defecto" → imprime la respuesta
   local r
@@ -138,28 +208,33 @@ preguntar() { # preguntar "Texto" "por defecto" → imprime la respuesta
   printf '\n' >&2; ui_texto "$1"
   if [[ -n $UI_TECLAS ]]; then read -r -e -i "$2" -p $'  \001'"$AZ"$'\002❯\001'"$FIN"$'\002 ' r </dev/tty || r=""
   else read -r -p "  [$2] ❯ " r </dev/tty || r=""; fi
+  r=${r#"${r%%[![:space:]]*}"}; r=${r%"${r##*[![:space:]]}"}   # sin espacios a los lados
   printf '%s' "${r:-$2}"
 }
 secreto() { # secreto "Etiqueta" ["Ayuda"] → imprime lo escrito; en pantalla se ve como puntos
-  local r="" k
+  local r="" t
   printf '\n  %s%s%s\n' "$NEG" "$1" "$FIN" >&2
-  [[ -z ${2:-} ]] || printf '  %s%s%s\n' "$GR" "$2" "$FIN" >&2
+  if [[ -n ${2:-} ]]; then printf '  %s%s%s\n' "$GR" "$2" "$FIN" >&2; fi
   if [[ -z $UI_TECLAS ]]; then read -r -s -p "  ❯ " r </dev/tty || true; printf '\n' >&2; printf '%s' "$r"; return 0; fi
   printf '  %s❯%s ' "$AZ$NEG" "$FIN" >&2
-  while IFS= read -rsn1 k </dev/tty; do
-    case $k in
-      '') break ;;
-      $'\x7f'|$'\b') [[ -n $r ]] || continue; ((${#r} <= 40)) && printf '\b \b' >&2; r=${r%?} ;;
-      $'\e') IFS= read -rsn2 -t 0.05 k </dev/tty || true ;;
-      *) r+=$k; ((${#r} <= 40)) && printf '%s●%s' "$GR" "$FIN" >&2 ;;
-    esac
+  while :; do
+    t=$(ui_tecla)
+    case $t in
+      enter|fin) break ;;
+      borrar) if [[ -n $r ]]; then
+                if ((${#r} <= 40)); then printf '\b \b' >&2; fi
+                r=${r%?}
+              fi ;;
+      c:*) r+=${t#c:}; if ((${#r} <= 40)); then printf '%s●%s' "$GR" "$FIN" >&2; fi ;;
+    esac   # flechas, Esc y demás teclas: no hacen nada
   done
   printf '\n' >&2; printf '%s' "$r"
 }
 # Menú: con flechas y la opción marcada (o con el número). «Nombre (detalle)» muestra el detalle en gris.
-# Imprime la opción elegida; si se cancela (Esc, q), no imprime nada.
+# Las flechas se quedan en la primera o la última opción (no se salen). Imprime la opción elegida;
+# con Esc o q pregunta si quieres salir y, si dices que sí, no imprime nada.
 elegir() { # elegir "Texto" opción descripción …
-  local texto=$1 ops=() nom=() des=() i m=0 sel=0 k r n listo=""
+  local texto=$1 ops=() nom=() des=() i m=0 sel=0 t r n listo=""
   shift
   while (($# > 1)); do
     ops+=("$1")
@@ -167,13 +242,15 @@ elegir() { # elegir "Texto" opción descripción …
     shift 2
   done
   n=${#ops[@]}
-  for i in "${!nom[@]}"; do (($(ui_len "${nom[i]}") > m)) && m=$(ui_len "${nom[i]}"); done
+  for i in "${!nom[@]}"; do if (($(ui_len "${nom[i]}") > m)); then m=$(ui_len "${nom[i]}"); fi; done
   printf '\n' >&2; ui_texto "$texto"; printf '\n' >&2
   if [[ -z $UI_TECLAS ]]; then
     for i in "${!ops[@]}"; do printf '    %d  %s\n' $((i + 1)) "$(ui_par "${nom[i]}" "${des[i]}" $((m + 3)))" >&2; done
     while :; do
       read -r -p "  Elige [1]: " r </dev/tty || return 0
-      r=${r:-1}; [[ $r =~ ^[0-9]{1,2}$ ]] && ((10#$r >= 1 && 10#$r <= n)) && { printf '%s' "${ops[10#$r - 1]}"; return 0; }
+      r=${r//[[:space:]]/}; r=${r:-1}
+      if [[ $r =~ ^[0-9]{1,2}$ ]] && ((10#$r >= 1 && 10#$r <= n)); then printf '%s' "${ops[10#$r - 1]}"; return 0; fi
+      printf '  Escribe un número del 1 al %d.\n' "$n" >&2
     done
   fi
   while :; do
@@ -184,24 +261,27 @@ elegir() { # elegir "Texto" opción descripción …
     printf '\r\e[2K\n\r\e[2K  %s↑↓%s %smoverte%s   %sEnter%s %selegir%s   %s1–%d%s %satajo%s   %sEsc%s %ssalir%s' \
       "$NEG" "$FIN" "$GR" "$FIN" "$NEG" "$FIN" "$GR" "$FIN" "$NEG" "$n" "$FIN" "$GR" "$FIN" "$NEG" "$FIN" "$GR" "$FIN" >&2
     if [[ -n $listo ]]; then printf '\n' >&2; printf '%s' "${ops[sel]}"; return 0; fi
-    IFS= read -rsn1 k </dev/tty || { printf '\n' >&2; return 0; }
-    case $k in
-      '') listo=1 ;;
-      $'\e') IFS= read -rsn2 -t 0.05 r </dev/tty || r=""
-             case $r in '[A'|'OA') ((sel = (sel + n - 1) % n)) ;; '[B'|'OB') ((sel = (sel + 1) % n)) ;; '') printf '\n' >&2; return 0 ;; esac ;;
-      k) ((sel = (sel + n - 1) % n)) ;;
-      j) ((sel = (sel + 1) % n)) ;;
-      q|Q) printf '\n' >&2; return 0 ;;
-      [1-9]) if ((k <= n)); then sel=$((k - 1)); listo=1; fi ;;
-    esac
+    t=$(ui_tecla)
+    case $t in
+      enter) listo=1 ;;
+      arriba|izquierda|c:k) if ((sel > 0)); then sel=$((sel - 1)); fi ;;
+      abajo|derecha|c:j) if ((sel < n - 1)); then sel=$((sel + 1)); fi ;;
+      c:[1-9]) if ((${t#c:} <= n)); then sel=$((${t#c:} - 1)); listo=1; fi ;;
+      esc|c:q|c:Q)
+        printf '\n' >&2
+        if confirmar "¿Salir del instalador? No se crea nada." no; then return 0; fi
+        printf '\n' >&2; ui_texto "$texto"; printf '\n' >&2; continue ;;
+      fin) printf '\n' >&2; return 0 ;;
+    esac   # cualquier otra tecla no hace nada
     printf '\r\e[%dA' $((n + 1)) >&2
   done
 }
 # ---------- fin de Pantalla ----------
 UI_APP="Amplitud$RO.$FIN"   # el punto rojo de Amplitud
+trap ui_cancelar INT
 # comprobar código → ok | invalido | sin-acceso | sin-red
 comprobar() {
-  local c; c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Authorization: Bearer $1" "https://api.github.com/repos/$REPO" || true)
+  local c; c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 -H "Authorization: Bearer $1" "https://api.github.com/repos/$REPO" || true)
   case "$c" in 200) echo ok ;; 401) echo invalido ;; 403|404) echo sin-acceso ;; *) echo sin-red ;; esac
 }
 
@@ -230,8 +310,8 @@ done
 bien "Código de acceso válido"
 
 tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
-girar "Bajando el instalador" curl -fsSL --max-time 60 -H "Authorization: Bearer $codigo" -H "Accept: application/vnd.github.raw" \
+girar "Bajando el instalador" curl -fsSL --max-time 60 --retry 3 -H "Authorization: Bearer $codigo" -H "Accept: application/vnd.github.raw" \
   "https://api.github.com/repos/$REPO/contents/$RUTA?ref=main" -o "$tmp" || error "No pude bajar el instalador. Vuelve a intentarlo en un momento."
-head -1 "$tmp" | grep -q '^#!/usr/bin/env bash' || error "El instalador que bajé no es válido. Vuelve a intentarlo en un momento."
+grep -q '^#!/usr/bin/env bash' < <(head -1 "$tmp") || error "El instalador que bajé no es válido. Vuelve a intentarlo en un momento."
 
 AMPLITUD_TOKEN="$codigo" AMPLITUD_REPO="$REPO" PRESIONLAB_COLOR="$UI_PROF" bash "$tmp"
