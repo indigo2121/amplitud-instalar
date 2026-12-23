@@ -279,19 +279,62 @@ elegir() { # elegir "Texto" opción descripción …
 # ---------- fin de Pantalla ----------
 UI_APP="Amplitud$RO.$FIN"   # el punto rojo de Amplitud
 trap ui_cancelar INT
+
+# ---------- El ticket (diseño D, aprobado el 23 dic 2026; el mismo bloque en el lanzador y en el instalador) ----------
+# En el nodo, la instalación se ve como el recibo de una caja: una tira de 46 columnas en el centro, con puntos guía
+# hasta cada valor, que se va llenando mientras instala y termina con el QR y el código de instalación.
+TK_W=46; TK_ABIERTO=""; TK_FILA=""; MESES_C=(ene feb mar abr may jun jul ago sep oct nov dic)
+# El rojo de Amplitud es el acento (antes azul); el botón marcado va con fondo rojo; el QR, negro sobre blanco.
+MARCA=$RO; TK_SEL="$NEG[ "; TK_SEL_FIN=" ]$FIN"; TK_QR=""
+case "$UI_PROF" in
+  24) MARCA=$'\e[38;2;255;77;94m'; TK_SEL=$'\e[1;97;48;2;224;0;26m'; TK_SEL_FIN=$FIN; TK_QR=$'\e[38;2;0;0;0;48;2;255;255;255m' ;;
+  256) MARCA=$'\e[38;5;203m'; TK_SEL=$'\e[1;97;48;5;160m'; TK_SEL_FIN=$FIN; TK_QR=$'\e[38;5;16;48;5;231m' ;;
+  16) TK_SEL=$'\e[1;97;41m'; TK_SEL_FIN=$FIN; TK_QR=$'\e[30;107m' ;;
+esac
+AZ=$MARCA; AZUL=$MARCA
+tk_x() { local x=$(((UI_W + 2 - TK_W) / 2)); ((x < 2)) && x=2; printf '%*s' "$x" ''; }
+tk_linea() { # tk_linea "contenido" → una línea del ticket (mide sin colores)
+  local n=$((TK_W - 4 - $(ui_len "$1"))); ((n < 0)) && n=0
+  printf '%s%s│%s %s%*s %s│%s\n' "$(tk_x)" "$LI" "$FIN" "$1" "$n" '' "$LI" "$FIN"
+}
+tk_centro() { local n=$(((TK_W - 4 - $(ui_len "$1")) / 2)); ((n < 0)) && n=0; tk_linea "$(printf '%*s' "$n" '')$1"; }
+tk_tope()    { printf '%s%s┌%s┐%s\n' "$(tk_x)" "$LI" "$(ui_rep ─ $((TK_W - 2)))" "$FIN"; }
+tk_pie()     { printf '%s%s└%s┘%s\n' "$(tk_x)" "$LI" "$(ui_rep ─ $((TK_W - 2)))" "$FIN"; }
+tk_corte()   { printf '%s%s├%s┤%s\n' "$(tk_x)" "$LI" "$(ui_rep ' ─' $(((TK_W - 2) / 2)))" "$FIN"; }
+tk_dientes() { printf '%s%s%s%s\n' "$(tk_x)" "$LI" "$(ui_rep '╲╱' $((TK_W / 2)))" "$FIN"; }
+tk_fila_txt() { # tk_fila_txt "Etiqueta" "valor" [color del valor] [marca] → «Etiqueta ......... valor ✓»
+  local et=$1 v=$2 c=${3:-} m=${4:-} n
+  n=$((TK_W - 4 - ${#et} - ${#v} - 2 - (${#m} ? 2 : 0)))
+  if ((n < 1)); then v="${v:0:$((${#v} + n - 2))}…"; n=1; fi
+  printf '%s %s%s%s %s%s%s%s' "$et" "$LI" "$(ui_rep . "$n")" "$FIN" "$c" "$v" "$FIN" "${m:+ $m}"
+}
+tk_puntos() { tk_linea "$(tk_fila_txt "$@")"; }
+tk_cabeza() { # tk_cabeza "Instalación" → el encabezado del ticket, con la fecha y la hora
+  local m; m=$(date +%-m)
+  tk_tope; tk_linea ""
+  tk_centro "${NEG}Amplitud$FIN$NEG$MARCA.$FIN"
+  tk_centro "${GR}by PRESION$FIN${MARCA}LAB$FIN"   # como en la app: by pequeño, PRESION gris y LAB rojo
+  tk_centro "$GR$UI_QUE$FIN"; tk_linea ""
+  tk_centro "$GR${1:-Instalación} · $(date +%-d) ${MESES_C[m - 1]} $(date +%Y) · $(date +%H:%M)$FIN"
+  tk_corte
+}
 # comprobar código → ok | invalido | sin-acceso | sin-red
 comprobar() {
   local c; c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 -H "Authorization: Bearer $1" "https://api.github.com/repos/$REPO" || true)
   case "$c" in 200) echo ok ;; 401) echo invalido ;; 403|404) echo sin-acceso ;; *) echo sin-red ;; esac
 }
 
-clear 2>/dev/null || true
-logo
+if [[ -n $UI_TECLAS ]]; then clear 2>/dev/null || true; fi
 [[ $EUID -eq 0 ]] || error "Ejecútalo como root en la consola del nodo Proxmox."
 command -v pct >/dev/null || error "Esto no parece un nodo Proxmox. Ábrelo en Datacenter → tu nodo → Shell."
 command -v curl >/dev/null || error "Falta curl en este nodo (apt install curl)."
 
-printf '\n  Este asistente crea un contenedor nuevo con Amplitud.\n  %sNo toca tus otros contenedores ni máquinas. Solo necesitas el código de acceso.%s\n' "$GR" "$FIN"
+printf '\n'; tk_cabeza "Bienvenida"
+tk_linea "Este asistente crea un contenedor nuevo"
+tk_linea "con Amplitud. No toca tus otros"
+tk_linea "contenedores ni máquinas."; tk_linea ""
+tk_linea "${GR}Solo necesitas el código de acceso que$FIN"; tk_linea "${GR}te dio PRESIONLAB.$FIN"; tk_linea ""
+tk_pie
 confirmar "¿Empezamos?" || exit 0
 
 codigo=""
