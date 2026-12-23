@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 
 REPO="${AMPLITUD_REPO:-indigo2121/amplitud}"
-RUTA="03-sistema/despliegue/instalar.sh"
+RUTA="despliegue/instalar.sh"
 FORMATO='^(github_pat_|ghp_)[A-Za-z0-9_]{20,255}$'
 UI_APP=Amplitud; UI_QUE="Primero Dios. Después, todo lo demás."; UI_DONDE=Proxmox; UI_PASOS=(); UI_AUTO=""
 # ---------- Pantalla · línea PresionLAB (el mismo bloque en todos los instaladores; ver instalador/README) ----------
